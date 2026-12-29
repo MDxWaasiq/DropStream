@@ -8,14 +8,19 @@ import {
   ArrowDown, ArrowRight, Bell, Check, ChevronDown,
   File, FileText, Hash, Image as ImageIcon, Inbox, Link2,
   Lock, Menu, MessageSquare, MoreHorizontal, Paperclip, Pin, Plus, Search,
-  Send, Settings, Sparkles, Trash2, X, Sun, Moon, Download, Clock, Layers,
+  Send, Settings, Sparkles, Trash2, X, Sun, Moon, Clock, Layers, Copy, RefreshCw,
 } from "lucide-react";
 import { defaultChannels, label, type Drop } from "@/lib/model";
 import { parseComposer } from "@/lib/parse";
-import { readDrops, writeDrop } from "@/lib/storage";
-import { exportDrops, searchDrops } from "@/lib/search";
+import { searchDrops } from "@/lib/search";
 import { AiSettings } from "@/components/AiSettings";
 import { askInbox } from "@/lib/ai/ask-client";
+import { indexDrop } from "@/lib/ai/index-client";
+import { keyHeaders, readAiPreferences } from "@/lib/ai/preferences";
+import { repository } from "@/lib/repository";
+import { clearPrivateIndex } from "@/lib/index-state";
+import { DropEditModal } from "@/components/DropEditModal";
+import { WorkspaceMaintenance } from "@/components/WorkspaceMaintenance";
 
 type View = "inbox" | "reminders" | "settings";
 const dateLabel = (date: string) => {
@@ -52,12 +57,15 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
   const [notice, setNotice] = useState("");
   const [dark, setDark] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [keyMode, setKeyMode] = useState<"byok" | "server" | "none">("none");
+  const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const askInput = useRef<HTMLInputElement>(null);
   const bus = useRef<BroadcastChannel | null>(null);
   const refresh = useCallback(async () => {
-    try { setDrops(await readDrops()); }
+    try { setDrops(await repository.listDrops()); }
     catch { setNotice("Local storage could not be opened."); }
     finally { setLoaded(true); }
   }, []);
@@ -78,7 +86,7 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
         tags: parsedShare.tags, private: false, pinned: false, createdAt: new Date().toISOString(),
         remindAt: parsedShare.remindAt,
       };
-      void writeDrop(drop).then(async () => {
+      void repository.createDrop(drop).then(async () => {
         for (const name of ["shared_title", "shared_text", "shared_url"]) params.delete(name);
         const query = params.toString();
         window.history.replaceState(window.history.state, "", "/" + (query ? "?" + query : ""));
@@ -101,15 +109,17 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
     const timer = window.setTimeout(() => {
     if (window.matchMedia("(max-width: 950px)").matches) setAskOpen(false);
     setDark(localStorage.getItem("dropstream-theme") === "dark");
-    const saved = localStorage.getItem("dropstream-channels");
-    if (saved) {
-      try {
-        const values: unknown = JSON.parse(saved);
-        if (Array.isArray(values) && values.every(v => typeof v === "string")) setChannels([...new Set([...defaultChannels, ...values])]);
-      } catch { /* Keep defaults when preferences are unavailable. */ }
-    }
+    void repository.listChannels().then(setChannels).catch(() => {});
+    const prefs = readAiPreferences();
+    void fetch("/api/ai-mode?provider=" + prefs.provider, { headers: keyHeaders(prefs) })
+      .then(response => response.json() as Promise<{ source?: string }>)
+      .then(result => { if (result.source === "byok" || result.source === "server" || result.source === "none") setKeyMode(result.source); })
+      .catch(() => setKeyMode(prefs[prefs.provider] ? "byok" : "none"));
     const selected = new URLSearchParams(window.location.search).get("channel");
     if (selected && /^[a-z0-9][a-z0-9-]{0,31}$/.test(selected)) setChannel(selected);
+    const action = new URLSearchParams(window.location.search).get("action");
+    if (action === "note") composer.current?.focus();
+    if (action === "ask") { setAskOpen(true); window.setTimeout(() => askInput.current?.focus(), 0); }
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
@@ -129,13 +139,34 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const save = async (drop: Drop | string) => {
+  const save = async (drop: Drop | string, create = false) => {
     try {
-      await writeDrop(drop);
+      if (typeof drop === "string") await repository.deleteDrop(drop);
+      else if (create) await repository.createDrop(clearPrivateIndex(drop));
+      else await repository.updateDrop(clearPrivateIndex(drop));
       await refresh();
       bus.current?.postMessage("changed");
       return true;
     } catch { setNotice("Could not save to local storage."); return false; }
+  };
+  const runIndex = async (drop: Drop): Promise<boolean> => {
+    try {
+      const current = (await repository.listDrops()).find(item => item.id === drop.id);
+      if (!current || current.private) return true;
+      const indexed = await indexDrop(current);
+      const latest = (await repository.listDrops()).find(item => item.id === drop.id);
+      if (!latest || latest.private || latest.title !== current.title || latest.content !== current.content) return false;
+      const saved = await save({ ...latest, summary: indexed.summary,
+        tags: JSON.stringify(latest.tags) === JSON.stringify(current.tags) ? indexed.tags : latest.tags, index_chunks: indexed.index_chunks,
+        embedding_status: indexed.embedding_status, embedding_error: indexed.embedding_error });
+      return saved && indexed.embedding_status !== "failed";
+    } catch {
+      const latest = (await repository.listDrops().catch(() => [] as Drop[])).find(item => item.id === drop.id);
+      if (latest && !latest.private && latest.content === drop.content) {
+        await save({ ...latest, embedding_status: "failed", embedding_error: "Indexing could not be completed." });
+      }
+      return false;
+    }
   };
   const parsed = useMemo(() => parseComposer(draft), [draft]);
   const submit = async () => {
@@ -146,11 +177,13 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
       id: crypto.randomUUID(), title, content: parsed.content, type,
       channel, tags: parsed.tags, private: isPrivate, pinned: false,
       createdAt: new Date().toISOString(), remindAt: parsed.remindAt, attachment,
+      embedding_status: isPrivate ? "skipped_private" : "pending",
     };
-    if (await save(drop)) {
+    if (await save(drop, true)) {
       setDraft(""); setAttachment(undefined); setPrivate(false);
       if (fileInput.current) fileInput.current.value = "";
       setNotice("Drop saved on this device.");
+      if (!drop.private) void runIndex(drop);
     }
   };
   const sorted = useMemo(() => [...drops].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.createdAt.localeCompare(a.createdAt)), [drops]);
@@ -161,18 +194,14 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
   const toggleTheme = () => {
     const next = !dark; setDark(next); localStorage.setItem("dropstream-theme", next ? "dark" : "light");
   };
-  const addChannel = () => {
+  const addChannel = async () => {
     const name = window.prompt("Channel name")?.trim().toLowerCase().replace(/\s+/g, "-");
     if (!name) return;
     if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) { setNotice("Use up to 32 letters, numbers or hyphens."); return; }
-    const next = [...new Set([...channels, name])];
-    setChannels(next); localStorage.setItem("dropstream-channels", JSON.stringify(next)); setChannel(name); setMenu(false);
-  };
-  const download = (format: "json" | "markdown") => {
-    const blob = new Blob([exportDrops(drops, format)], { type: format === "json" ? "application/json" : "text/markdown" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a"); a.href = url; a.download = `dropstream-export.${format === "json" ? "json" : "md"}`; a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    try {
+      await repository.createChannel(name);
+      setChannels(await repository.listChannels()); setChannel(name); setMenu(false);
+    } catch { setNotice("Could not create the channel."); }
   };
   const ask = async (text: string) => {
     if (!text.trim() || asking) return;
@@ -188,6 +217,16 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
     finally { setAsking(false); }
   };
   const focusComposer = () => { setMenu(false); composer.current?.focus(); };
+  const openAction = (action: "note" | "ask") => {
+    setPalette(false); setMenu(false);
+    if (view !== "inbox") { router.push("/?action=" + action); return; }
+    if (action === "note") focusComposer();
+    else { setAskOpen(true); window.setTimeout(() => askInput.current?.focus(), 0); }
+  };
+  const copyDrop = async (drop: Drop) => {
+    try { await navigator.clipboard.writeText([drop.title, drop.content].filter(Boolean).join("\n")); setNotice("Drop copied."); }
+    catch { setNotice("Could not copy this drop."); }
+  };
 
   return <div className={`app-frame ${dark ? "dark-mode" : ""}`}>
     <aside className={`sidebar ${menu ? "sidebar-open" : ""}`}>
@@ -225,6 +264,7 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
         <div className="breadcrumb"><button className="icon-button mobile-menu" onClick={() => setMenu(!menu)} aria-label="Open navigation"><Menu size={20} /></button>
           <span className="crumb-muted">Workspace</span><span className="crumb-divider">/</span><strong>{view === "inbox" ? "Inbox" : label(view)}</strong></div>
         <div className="top-actions">
+          <KeyModeBadge source={keyMode} />
           <button className="search-trigger" onClick={() => { setQuery(""); setPalette(true); }}><Search size={17} /><span>Search</span><kbd>⌘ K</kbd></button>
           <button className="icon-button theme-button" onClick={toggleTheme} aria-label="Toggle theme">{dark ? <Sun size={18} /> : <Moon size={18} />}</button>
           {view === "inbox" && <button className={`ask-trigger ${askOpen ? "selected" : ""}`} onClick={() => setAskOpen(!askOpen)}><Sparkles size={16} /><span>Ask AI</span></button>}
@@ -239,8 +279,11 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
               <p>Capture ideas, links, and files in one place.</p>
             </div>
             <section className="composer" aria-label="Create a drop"
+              onDragEnter={event => { event.preventDefault(); if (event.dataTransfer.types.includes("Files")) { dragDepth.current++; setDragging(true); } }}
               onDragOver={event => event.preventDefault()}
-              onDrop={event => { event.preventDefault(); if (event.dataTransfer.files[0]) setAttachment(event.dataTransfer.files[0]); }}>
+              onDragLeave={event => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false); }}
+              onDrop={event => { event.preventDefault(); dragDepth.current = 0; setDragging(false); if (event.dataTransfer.files[0]) setAttachment(event.dataTransfer.files[0]); }}>
+              {dragging && <div className="drop-overlay"><Paperclip size={22} /> Drop a file to attach</div>}
               <div className="composer-heading"><span className="composer-icon"><Plus size={17} /></span><strong>New drop</strong><span className="composer-hint">Quick capture</span></div>
               <textarea ref={composer} value={draft} onChange={e => setDraft(e.target.value)}
                 placeholder="Write a note, paste a link, or drop a file here…"
@@ -274,7 +317,9 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
               </div> :
               <div className="feed-list">{visible.map((drop, index) => <div key={drop.id}>
                 {(index === 0 || dateLabel(visible[index - 1].createdAt) !== dateLabel(drop.createdAt)) && <div className="date-divider">{dateLabel(drop.createdAt)}</div>}
-                <DropCard drop={drop} onPin={() => void save({ ...drop, pinned: !drop.pinned })} onEdit={() => setEditing(drop)} onDelete={() => { if (window.confirm("Delete this drop?")) void save(drop.id); }} />
+                <DropCard drop={drop} onPin={() => void save({ ...drop, pinned: !drop.pinned })} onEdit={() => setEditing(drop)}
+                  onCopy={() => void copyDrop(drop)} onRetry={() => void runIndex(drop)}
+                  onDelete={() => { if (window.confirm("Delete this drop?")) void save(drop.id); }} />
               </div>)}</div>}
           </>}
           {view === "reminders" && <>
@@ -298,8 +343,7 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
             <div className="page-heading"><div className="eyebrow"><span className="eyebrow-line" /> WORKSPACE</div><h1>Settings</h1><p>Manage your workspace preferences and data.</p></div>
             <section className="group"><h2>Appearance</h2><button className="tool-button" onClick={toggleTheme}>{dark ? <Sun size={16} /> : <Moon size={16} />} Switch to {dark ? "light" : "dark"} mode</button></section>
             <AiSettings />
-            <section className="group"><h2>Data ownership</h2><p className="muted">Your drops are stored in this browser. Exports include attachment names, and exclude file contents.</p>
-              <div className="settings-actions"><button className="tool-button" onClick={() => download("json")}><Download size={16} /> Export JSON</button><button className="tool-button" onClick={() => download("markdown")}><Download size={16} /> Export Markdown</button></div></section>
+            <WorkspaceMaintenance drops={drops} channels={channels} onReindex={runIndex} />
             <section className="group"><h2>Workspace status</h2><p className="muted">Local browser storage · Keyword retrieval</p></section>
           </>}
         </main>
@@ -326,6 +370,7 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
             </>}
           </div>
           <form className="ask-form" onSubmit={e => { e.preventDefault(); void ask(question); }}>
+            <KeyModeBadge source={keyMode} />
             <div className="ask-mode"><span className="mode-dot" />{answerMode === "keyword_rag" ? "Keyword + AI" : answerMode === "hybrid_rag" ? "Hybrid RAG" : "Keyword Only"}</div>
             <div className="ask-input-wrap"><input ref={askInput} value={question} onChange={e => setQuestion(e.target.value)} placeholder="Ask a question…" aria-label="Ask a question" />
               <button className="ask-send" disabled={!question.trim() || asking} aria-label="Search question"><ArrowRight size={17} /></button></div>
@@ -337,23 +382,30 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
     {palette && <div className="modal-backdrop" onMouseDown={() => setPalette(false)}><div className="palette-modal" role="dialog" aria-modal="true" aria-label="Search drops" onMouseDown={e => e.stopPropagation()}>
       <div className="palette-input"><Search size={20} /><input autoFocus value={query} onChange={e => setQuery(e.target.value)} placeholder="Search your drops…" /><button className="icon-button" onClick={() => setPalette(false)}><X size={17} /></button></div>
       <div className="palette-results">{query.trim() ? matches.length ? matches.map(d => <button className="result-card" key={d.id} onClick={() => { setPalette(false); setEditing(d); }}><FileText size={16} /><span>{d.title}</span></button>) : <p className="muted">No matching drops.</p> : <>
+        <button className="palette-action" onClick={() => openAction("note")}><Plus size={16} /> New note</button>
+        <button className="palette-action" onClick={() => openAction("ask")}><Sparkles size={16} /> Ask AI</button>
         <Link href="/reminders" onClick={() => setPalette(false)}><Bell size={16} /> Go to reminders</Link>
         <Link href="/settings" onClick={() => setPalette(false)}><Settings size={16} /> Go to settings</Link>
+        <button className="palette-action" onClick={() => { toggleTheme(); setPalette(false); }}>{dark ? <Sun size={16} /> : <Moon size={16} />} Toggle theme</button>
       </>}</div>
     </div></div>}
-    {editing && <div className="modal-backdrop" onMouseDown={() => setEditing(undefined)}><div className="edit-modal" role="dialog" aria-modal="true" aria-label="Edit drop" onMouseDown={e => e.stopPropagation()}>
-      <div className="modal-heading"><h2>Edit drop</h2><button className="icon-button" onClick={() => setEditing(undefined)}><X size={18} /></button></div>
-      <label>Title<input value={editing.title} onChange={e => setEditing({ ...editing, title: e.target.value })} /></label>
-      <label>Content<textarea value={editing.content} onChange={e => setEditing({ ...editing, content: e.target.value })} /></label>
-      <label>Channel<select value={editing.channel} onChange={e => setEditing({ ...editing, channel: e.target.value })}>{channels.map(c => <option key={c} value={c}>{label(c)}</option>)}</select></label>
-      <label className="check-label"><input type="checkbox" checked={editing.private} onChange={e => setEditing({ ...editing, private: e.target.checked })} /> Private drop</label>
-      <button className="primary-button" onClick={async () => { if (await save(editing)) setEditing(undefined); }}>Save changes</button>
-    </div></div>}
+    {editing && <DropEditModal key={editing.id} drop={editing} channels={channels} onClose={() => setEditing(undefined)}
+      onSave={drop => { void save(drop).then(saved => {
+        if (!saved) return;
+        setEditing(undefined);
+        if (!drop.private && drop.embedding_status === "pending") void runIndex(drop);
+      }); }} />}
     {notice && <div className="toast" role="status">{notice}</div>}
   </div>;
 }
 
-function DropCard({ drop, onPin, onEdit, onDelete }: { drop: Drop; onPin: () => void; onEdit: () => void; onDelete: () => void }) {
+function KeyModeBadge({ source }: { source: "byok" | "server" | "none" }) {
+  return <span className="key-mode"><span className="mode-dot" />{source === "byok" ? "BYOK Key" : source === "server" ? "Server Free Key" : "Keyword-Only Mode"}</span>;
+}
+
+function DropCard({ drop, onPin, onEdit, onDelete, onCopy, onRetry }: {
+  drop: Drop; onPin: () => void; onEdit: () => void; onDelete: () => void; onCopy: () => void; onRetry: () => void;
+}) {
   const [fileUrl, setFileUrl] = useState("");
   useEffect(() => {
     if (!drop.attachment) return;
@@ -366,11 +418,17 @@ function DropCard({ drop, onPin, onEdit, onDelete }: { drop: Drop; onPin: () => 
       <span className="drop-time">{new Date(drop.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span>
       {drop.private && <Lock size={14} />}{drop.pinned && <Pin size={14} />}</div>
     <h3>{drop.title}</h3>{drop.content && drop.content !== drop.title && <p>{drop.content}</p>}
+    {drop.summary && <p>{drop.summary}</p>}
     {fileUrl && drop.type === "image" && <div className="attachment-preview"><Image src={fileUrl} width={480} height={300} unoptimized alt={drop.attachment?.name ?? "Attachment"} /></div>}
     {fileUrl && <a className="text-button" href={fileUrl} download={drop.attachment?.name}><Paperclip size={15} /> {drop.attachment?.name}</a>}
     {drop.type === "link" && <a className="text-button" href={parseComposer(drop.content).url} target="_blank" rel="noreferrer"><Link2 size={15} /> Open link</a>}
-    <div className="drop-card-footer"><div className="tag-row">{drop.tags.map(t => <span className="tag" key={t}>#{t}</span>)}{drop.remindAt && <span className="tag"><Bell size={12} /> {new Date(drop.remindAt).toLocaleDateString()}</span>}</div>
-      <div className="card-actions"><button className="icon-button" onClick={onPin} aria-label={drop.pinned ? "Unpin" : "Pin"}><Pin size={15} /></button>
+    <div className="drop-card-footer"><div className="tag-row">
+      <span className="tag">{drop.private ? "Private · Local Only" : drop.embedding_status === "indexed" ? "Indexed" : drop.embedding_status === "failed" ? "Failed" : "Pending"}</span>
+      {drop.tags.map(t => <span className="tag" key={t}>#{t}</span>)}{drop.remindAt && <span className="tag"><Bell size={12} /> {new Date(drop.remindAt).toLocaleDateString()}</span>}</div>
+      <div className="card-actions">
+        {!drop.private && drop.embedding_status !== "indexed" && <button className="icon-button" onClick={onRetry} aria-label="Retry indexing" title="Retry indexing"><RefreshCw size={15} /></button>}
+        <button className="icon-button" onClick={onCopy} aria-label="Copy drop" title="Copy"><Copy size={15} /></button>
+        <button className="icon-button" onClick={onPin} aria-label={drop.pinned ? "Unpin" : "Pin"} title={drop.pinned ? "Unpin" : "Pin"}><Pin size={15} /></button>
         <button className="icon-button" onClick={onEdit} aria-label="Edit"><MoreHorizontal size={17} /></button>
         <button className="icon-button" onClick={onDelete} aria-label="Delete"><Trash2 size={15} /></button></div></div>
   </article>;

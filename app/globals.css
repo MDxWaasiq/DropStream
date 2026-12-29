@@ -116,3 +116,12 @@ h2 { font-size: 20px; font-weight: 700; letter-spacing: -.6px; }.sort-label { co
 .settings-fields input, .settings-fields select { width: 100%; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px; }
 .answer-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text) !important; }
 .citation-reason { display: block; color: var(--muted); margin-top: 4px; font-size: 11px; }
+.composer { position: relative; }
+.drop-overlay { position: absolute; inset: 0; z-index: 2; border: 2px dashed var(--accent); border-radius: 15px; background: var(--accent-soft); color: var(--accent-text); display: flex; gap: 9px; align-items: center; justify-content: center; pointer-events: none; font-weight: 650; }
+.key-mode { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; border: 1px solid var(--line); border-radius: 20px; padding: 5px 9px; color: var(--accent-text); background: var(--accent-soft); font-size: 11px; font-weight: 650; }
+.ask-form .key-mode { margin-bottom: 10px; }
+.palette-action { width: 100%; display: flex; gap: 8px; align-items: center; padding: 9px; border: 0; background: transparent; color: var(--text); text-align: left; border-radius: 7px; }
+.palette-action:hover { background: var(--soft); }
+.storage-meter { display: block; width: 100%; height: 9px; margin: 10px 0; accent-color: var(--accent); }
+.edit-modal { max-height: 82vh; overflow-y: auto; }
+@media (max-width: 700px) { .top-actions > .key-mode { display: none; }.drop-card-footer { flex-wrap: wrap; gap: 6px; } }
