@@ -111,3 +111,8 @@ h2 { font-size: 20px; font-weight: 700; letter-spacing: -.6px; }.sort-label { co
   .feed-heading { margin-top: 25px; }.empty-feed { padding: 24px 13px; }.sort-label { font-size: 11px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; } }
+.settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0; }
+.settings-fields label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
+.settings-fields input, .settings-fields select { width: 100%; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px; }
+.answer-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text) !important; }
+.citation-reason { display: block; color: var(--muted); margin-top: 4px; font-size: 11px; }

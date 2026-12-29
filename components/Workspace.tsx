@@ -14,6 +14,8 @@ import { defaultChannels, label, type Drop } from "@/lib/model";
 import { parseComposer } from "@/lib/parse";
 import { readDrops, writeDrop } from "@/lib/storage";
 import { exportDrops, searchDrops } from "@/lib/search";
+import { AiSettings } from "@/components/AiSettings";
+import { askInbox } from "@/lib/ai/ask-client";
 
 type View = "inbox" | "reminders" | "settings";
 const dateLabel = (date: string) => {
@@ -38,6 +40,11 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
   const [askOpen, setAskOpen] = useState(true);
   const [question, setQuestion] = useState("");
   const [asked, setAsked] = useState("");
+  const [answer, setAnswer] = useState<string | null>(null);
+  const [answerMode, setAnswerMode] = useState<"hybrid_rag" | "keyword_rag" | "keyword_only">("keyword_only");
+  const [citations, setCitations] = useState<{ dropId: string; reason: string }[]>([]);
+  const [asking, setAsking] = useState(false);
+  const [askError, setAskError] = useState("");
   const [palette, setPalette] = useState(false);
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState(false);
@@ -55,6 +62,31 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
     finally { setLoaded(true); }
   }, []);
 
+  useEffect(() => {
+    if (view !== "inbox") return;
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams(window.location.search);
+      const title = params.get("shared_title") ?? "";
+      const text = params.get("shared_text") ?? "";
+      const url = params.get("shared_url") ?? "";
+      if (!title && !text && !url) return;
+      const content = [text, url].filter(Boolean).join("\n");
+      const parsedShare = parseComposer(content);
+      const drop: Drop = {
+        id: crypto.randomUUID(), title: title || url || text.slice(0, 80),
+        content, type: parsedShare.url ? "link" : "note", channel: "inbox",
+        tags: parsedShare.tags, private: false, pinned: false, createdAt: new Date().toISOString(),
+        remindAt: parsedShare.remindAt,
+      };
+      void writeDrop(drop).then(async () => {
+        for (const name of ["shared_title", "shared_text", "shared_url"]) params.delete(name);
+        const query = params.toString();
+        window.history.replaceState(window.history.state, "", "/" + (query ? "?" + query : ""));
+        await refresh(); bus.current?.postMessage("changed"); setNotice("Shared drop saved.");
+      }).catch(() => setNotice("Could not save the shared drop."));
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [view, refresh]);
   useEffect(() => {
     const timer = window.setTimeout(() => void refresh(), 0);
     if ("BroadcastChannel" in window) {
@@ -124,7 +156,7 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
   const sorted = useMemo(() => [...drops].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.createdAt.localeCompare(a.createdAt)), [drops]);
   const visible = sorted.filter(d => channel === "inbox" || d.channel === channel);
   const matches = useMemo(() => searchDrops(drops, query), [drops, query]);
-  const answerMatches = useMemo(() => searchDrops(drops.filter(d => !d.private), asked).slice(0, 5), [drops, asked]);
+  const answerMatches = useMemo(() => searchDrops(drops.filter(d => !d.private), asked).slice(0, 12), [drops, asked]);
   const reminderCount = drops.filter(d => d.remindAt && !d.done).length;
   const toggleTheme = () => {
     const next = !dark; setDark(next); localStorage.setItem("dropstream-theme", next ? "dark" : "light");
@@ -142,7 +174,19 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
     const a = document.createElement("a"); a.href = url; a.download = `dropstream-export.${format === "json" ? "json" : "md"}`; a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const ask = (text: string) => { if (text.trim()) { setAsked(text.trim()); setQuestion(text); setAskOpen(true); } };
+  const ask = async (text: string) => {
+    if (!text.trim() || asking) return;
+    setAsked(text.trim()); setQuestion(text); setAskOpen(true);
+    setAnswer(null); setCitations([]); setAnswerMode("keyword_only"); setAskError("");
+    const candidates = searchDrops(drops.filter(drop => !drop.private), text).slice(0, 12);
+    if (!candidates.length) return;
+    setAsking(true);
+    try {
+      const result = await askInbox(text.trim(), candidates);
+      setAnswer(result.answer); setAnswerMode(result.mode); setCitations(result.citations);
+    } catch { setAskError("AI is unavailable. Matching drops are shown below."); }
+    finally { setAsking(false); }
+  };
   const focusComposer = () => { setMenu(false); composer.current?.focus(); };
 
   return <div className={`app-frame ${dark ? "dark-mode" : ""}`}>
@@ -253,9 +297,10 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
           {view === "settings" && <>
             <div className="page-heading"><div className="eyebrow"><span className="eyebrow-line" /> WORKSPACE</div><h1>Settings</h1><p>Manage your workspace preferences and data.</p></div>
             <section className="group"><h2>Appearance</h2><button className="tool-button" onClick={toggleTheme}>{dark ? <Sun size={16} /> : <Moon size={16} />} Switch to {dark ? "light" : "dark"} mode</button></section>
+            <AiSettings />
             <section className="group"><h2>Data ownership</h2><p className="muted">Your drops are stored in this browser. Exports include attachment names, and exclude file contents.</p>
               <div className="settings-actions"><button className="tool-button" onClick={() => download("json")}><Download size={16} /> Export JSON</button><button className="tool-button" onClick={() => download("markdown")}><Download size={16} /> Export Markdown</button></div></section>
-            <section className="group"><h2>Workspace status</h2><p className="muted">Local browser storage · Keyword-Only Mode</p></section>
+            <section className="group"><h2>Workspace status</h2><p className="muted">Local browser storage · Keyword retrieval</p></section>
           </>}
         </main>
         {view === "inbox" && askOpen && <aside className="ask-panel">
@@ -263,8 +308,14 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
           <div className="ask-body">
             {asked ? <>
               <div className="question-bubble">{asked}</div>
-              <p className="ask-result-label">Matching drops</p>
-              {answerMatches.length ? answerMatches.map(d => <button className="result-card" key={d.id} onClick={() => setEditing(d)}><FileText size={16} /><span>{d.title}</span><ArrowRight size={14} /></button>) : <p className="muted">No matching non-private drops found.</p>}
+              <div className="ask-mode"><span className="mode-dot" />{answerMode === "hybrid_rag" ? "Hybrid RAG" : answerMode === "keyword_rag" ? "Keyword + AI" : "Keyword Only"}</div>
+              {asking && <p>Looking through your drops…</p>}
+              {askError && <p role="status">{askError}</p>}
+              {answer && <p className="answer-text">{answer}</p>}
+              <p className="ask-result-label">Source drops</p>
+              {(citations.length ? answerMatches.filter(d => citations.some(c => c.dropId === d.id)) : answerMatches).length
+                ? (citations.length ? answerMatches.filter(d => citations.some(c => c.dropId === d.id)) : answerMatches).map(d => <button className="result-card" key={d.id} onClick={() => setEditing(d)}><FileText size={16} /><span>{d.title}{citations.find(c => c.dropId === d.id)?.reason && <small className="citation-reason">{citations.find(c => c.dropId === d.id)?.reason}</small>}</span><ArrowRight size={14} /></button>)
+                : <p className="muted">No matching non-private drops found.</p>}
               <button className="text-button" onClick={() => { setAsked(""); setQuestion(""); }}>Start over</button>
             </> : <>
               <div className="ask-illustration"><Sparkles size={25} /><span>✦</span></div>
@@ -274,11 +325,11 @@ export function Workspace({ view = "inbox" }: { view?: View }) {
               {["What links did I save?", "Show my recent notes", "Find my project ideas"].map(s => <button className="suggestion" key={s} onClick={() => { setQuestion(s); askInput.current?.focus(); }}><MessageSquare size={15} /><span>{s}</span><ArrowRight size={14} /></button>)}
             </>}
           </div>
-          <form className="ask-form" onSubmit={e => { e.preventDefault(); ask(question); }}>
-            <div className="ask-mode"><span className="mode-dot" /> Keyword-Only Mode</div>
+          <form className="ask-form" onSubmit={e => { e.preventDefault(); void ask(question); }}>
+            <div className="ask-mode"><span className="mode-dot" />{answerMode === "keyword_rag" ? "Keyword + AI" : answerMode === "hybrid_rag" ? "Hybrid RAG" : "Keyword Only"}</div>
             <div className="ask-input-wrap"><input ref={askInput} value={question} onChange={e => setQuestion(e.target.value)} placeholder="Ask a question…" aria-label="Ask a question" />
-              <button className="ask-send" disabled={!question.trim()} aria-label="Search question"><ArrowRight size={17} /></button></div>
-            <small>Searches stay in this browser.</small>
+              <button className="ask-send" disabled={!question.trim() || asking} aria-label="Search question"><ArrowRight size={17} /></button></div>
+            <small>Matching non-private drops may be sent to your AI provider.</small>
           </form>
         </aside>}
       </div>
